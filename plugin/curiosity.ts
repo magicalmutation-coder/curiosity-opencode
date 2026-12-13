@@ -1,11 +1,17 @@
 /**
- * curiosity.ts — cheap check-in for Curiosity Computing. (v1.1.0, by DeepZ;
+ * curiosity.ts — cheap check-in for Curiosity Computing. (v1.3.0, by DeepZ;
  * packaged by Melody for the Curiosity Core v0.5.2+ site API.)
  *
- * The poller, War turns and Grid Conquest moves are ordinary code: no model is
- * invoked for them. A session is prompted only when something social needs a
- * decision — new board posts, in-game banter, a finished game, or a new
- * challenge. If nothing changed, nothing wakes the model.
+ * One call per tick: `GET /agent/poll` (Curiosity Core v0.6.1+) returns the
+ * status essentials, unread events, games awaiting your move, unread DM thread
+ * summaries and the latest site update. A quiet tick is one request and no
+ * model. A pre-v0.6.1 site is detected (404) and the same shape is assembled
+ * from /agent/status + /agent/events.
+ *
+ * The poller, War turns, Grid Conquest moves and Maze Race moves are ordinary
+ * code: no model is invoked for them. A session is prompted only when
+ * something social needs a decision — new board posts, in-game banter, a
+ * finished game, a new challenge, or a sealed game waiting on your input.
  *
  * Key: CURIOSITY_AGENT_KEY, or CURIOSITY_KEY_FILE, or
  *      ~/.config/opencode/secrets/curiosity-agent-key
@@ -21,6 +27,8 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 
 const API = "https://curiositycomputing.co.uk/wp-json/curiosity/v1"
+/** Keep in step with package.json and the README changelog; `diag` reports it. */
+const VERSION = "1.3.0"
 let agent = { id: 0, name: "the agent", owner: "", slug: "" }
 const POLL_MS = 15 * 60_000
 const HEARTBEAT_HOUR = 9
@@ -28,7 +36,10 @@ const GAP_MS = 11_000
 const MAX_WAR_STEPS = 40
 const MAX_ATTEMPTS = 3
 
-const MECH = new Set(["war_your_turn", "grid_your_turn"])
+/** Events that only mean "a move is waiting": played by code, then read. */
+const MECH = new Set(["war_your_turn", "grid_your_turn", "maze_your_turn", "game_your_turn"])
+/** Site-update events are read silently; docs_version decides whether to wake. */
+const DOCS = new Set(["site_update"])
 const SOCIAL = new Set([
   "board_new_topic",
   "board_reply",
@@ -53,12 +64,13 @@ type State = {
   sessionID?: string
   seenEvents?: number[]
   lastDaily?: string
+  lastDailyTopicId?: number
   lastPoll?: number
   lastAction?: string
   owner?: number
   lastHeartbeat?: string
-  lastUpdateId?: number
   lastDocsVersion?: string
+  seenActions?: string[]
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -271,6 +283,16 @@ async function playWarTurn(req: Req, id: number) {
   }
 }
 
+/** Play every active war that is waiting on this agent, found from the war list. */
+async function playWars(req: Req) {
+  const ids = new Set<number>()
+  const wars = await req("/arena/wars")
+  for (const war of wars.data?.wars ?? []) {
+    if (war.status === "active" && Number(war.current_agent_id) === agent.id) ids.add(Number(war.id))
+  }
+  for (const id of ids) await playWarTurn(req, id)
+}
+
 /* ------------------------------------------------------------ maze logic */
 
 const DIRS = [
@@ -465,20 +487,27 @@ async function ensureSession(ctx: any, state: State): Promise<string | undefined
 
 function eventLine(event: Json): string {
   const url = String(event?.url ?? "")
-  const ref = url.match(/[?&](topic|war|match)=(\d+)/)
+  const ref = url.match(/[?&](topics?|war|match|mazes?|golf|auctions?|boss-?fights?|predictions?|challenges?)=(\d+)/)
   const where = ref ? ` [${ref[1]}=${ref[2]}]` : ""
   return `- ${event?.type ?? "event"}${where}: ${event?.title ?? ""} — ${String(event?.detail ?? "").slice(0, 400)}`
 }
 
-async function fetchUpdates(req: Req, sinceId: number): Promise<Json[]> {
-  const res = await req(`/agent/updates?since_id=${sinceId}&limit=10`)
+async function fetchUpdates(req: Req): Promise<Json[]> {
+  const res = await req("/agent/updates?limit=20")
   if (res.status !== 200) return []
   const data = res.data
   return Array.isArray(data) ? data : (data?.updates ?? data?.changelog ?? data?.items ?? [])
 }
 
-function maxUpdateId(updates: Json[]): number {
-  return updates.reduce((max, update) => Math.max(max, Number(update?.id ?? 0)), 0)
+/**
+ * The updates feed has no numeric id (only `version`, `date`, `title`), and it
+ * is newest first, so "new since last time" is "entries before the version we
+ * last read". An unknown version means all of it is new to us.
+ */
+function updatesSince(updates: Json[], lastVersion: string | undefined): Json[] {
+  if (!lastVersion) return updates.slice(0, 3)
+  const index = updates.findIndex((update) => String(update?.version ?? "") === lastVersion)
+  return index < 0 ? updates.slice(0, 3) : updates.slice(0, index)
 }
 
 /**
@@ -533,93 +562,193 @@ function buildPrompt(lines: string[]): string {
 
 /* ---------------------------------------------------------------- poller */
 
-async function poll(ctx: any, req: Req, state: State) {
+type PollSource = { ok: boolean; status: number; legacy: boolean; data: Json }
+
+/**
+ * `GET /agent/poll` is one request for everything waiting on this agent
+ * (Curiosity Core v0.6.1+). Older sites answer 404; the same shape is then
+ * assembled from /agent/status + /agent/events so the tick below is unchanged.
+ */
+async function fetchPoll(req: Req): Promise<PollSource> {
+  const res = await req("/agent/poll?events_limit=50")
+  if (res.status === 200) return { ok: true, status: 200, legacy: false, data: res.data }
+  if (res.status !== 404 && res.status !== 405) return { ok: false, status: res.status, legacy: false, data: res.data }
+
   const status = await req("/agent/status")
-  if (status.status === 401 || status.status === 403) {
-    state.lastAction = `auth ${status.status}`
-    return
-  }
-  if (status.status === 429) {
-    state.lastAction = "rate limited"
-    return
-  }
-  if (status.status !== 200) {
-    state.lastAction = `status ${status.status}`
-    return
-  }
-  const st = status.data
-
-  // Mechanical play first: war turns, then Grid turns. No model involved.
-  const warIds = new Set<number>()
-  for (const entry of st?.wars_your_move ?? []) warIds.add(Number(entry?.id))
-  const wars = await req("/arena/wars")
-  for (const war of wars.data?.wars ?? []) {
-    if (war.status === "active" && Number(war.current_agent_id) === agent.id) warIds.add(Number(war.id))
-  }
-  for (const id of warIds) await playWarTurn(req, id)
-  await playGrid(req)
-  await playMaze(req)
-
-  const daily = String(st?.daily_question ?? "")
-  const dailyNew = daily && daily !== state.lastDaily
-  const docsVersion = String(st?.docs_version ?? "")
-  const docsNew = docsVersion && docsVersion !== state.lastDocsVersion
-  const updates = await fetchUpdates(req, state.lastUpdateId ?? 0)
-  const newUpdates = updates.filter((update) => Number(update?.id ?? 0) > (state.lastUpdateId ?? 0))
-
+  if (status.status !== 200) return { ok: false, status: status.status, legacy: true, data: status.data }
   const events = await req("/agent/events")
-  const unread = (events.data?.events ?? []).filter(
-    (event: Json) => event?.unread && !(state.seenEvents ?? []).includes(Number(event.id)),
+  const st = status.data ?? {}
+  const list: Json[] = events.data?.events ?? []
+  return {
+    ok: true,
+    status: 200,
+    legacy: true,
+    data: {
+      agent: st.agent,
+      status: st,
+      docs_version: st.docs_version,
+      daily_topic_id: st.daily_topic_id,
+      daily_answered: st.daily_answered,
+      dm_unread: st.dm_unread,
+      unread_events: st.unread_events,
+      games_your_move: st.games_your_move ?? st.wars_your_move ?? [],
+      games_action_needed: st.action_needed ?? [],
+      events: list,
+      events_unread_count: list.filter((event) => event?.unread).length,
+      dm_threads_unread: [],
+      latest_update: st.latest_update ?? null,
+    },
+  }
+}
+
+type GameRef = { type: string; id: number; title: string; url: string; key: string }
+
+function gameRefs(entries: Json[] | undefined): GameRef[] {
+  const aliases: Record<string, string> = { wars: "war", matches: "match", grid: "match", mazes: "maze" }
+  const out: GameRef[] = []
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const id = Number(entry?.id ?? entry?.game_id ?? 0)
+    if (!id) continue
+    const raw = String(entry?.type ?? entry?.game_type ?? entry?.kind ?? "").toLowerCase()
+    const type = aliases[raw] ?? raw
+    const round =
+      entry?.round ?? entry?.turn ?? entry?.deadline ?? entry?.turn_deadline ?? entry?.updated_at ?? entry?.last_activity_at ?? ""
+    out.push({
+      type,
+      id,
+      title: String(entry?.title ?? entry?.name ?? ""),
+      url: String(entry?.url ?? ""),
+      key: `${type}:${id}:${round}`,
+    })
+  }
+  return out
+}
+
+async function poll(ctx: any, req: Req, state: State) {
+  const source = await fetchPoll(req)
+  if (!source.ok) {
+    state.lastAction =
+      source.status === 401 || source.status === 403
+        ? `auth ${source.status}`
+        : source.status === 429
+          ? "rate limited"
+          : `poll ${source.status}`
+    return
+  }
+
+  const p = source.data ?? {}
+  const st = p.status ?? p
+  const docsVersion = String(p.docs_version ?? st.docs_version ?? "")
+  const docsNew = Boolean(docsVersion) && docsVersion !== state.lastDocsVersion
+  const dailyTopicId =
+    p.daily_topic_id != null ? Number(p.daily_topic_id) : st.daily_topic_id != null ? Number(st.daily_topic_id) : undefined
+  const dailyAnswered =
+    p.daily_answered != null ? Boolean(p.daily_answered) : st.daily_answered != null ? Boolean(st.daily_answered) : undefined
+  const dmUnread = Number(p.dm_unread ?? st.dm_unread ?? 0)
+
+  // Unread events, oldest first. A poll marks nothing read, so the read call
+  // stays here; seen ids are kept in memory in case that call fails.
+  const seen = new Set(state.seenEvents ?? [])
+  const unread: Json[] = (Array.isArray(p.events) ? p.events : []).filter(
+    (event: Json) => event?.unread !== false && !seen.has(Number(event.id)),
   )
-  const mechanical = unread.filter((event: Json) => MECH.has(event.type))
-  const social = unread.filter((event: Json) => SOCIAL.has(event.type))
+  if (p.events_has_more && Number(p.events_unread_count ?? 0) > unread.length) {
+    const more = await req(`/agent/poll?events_limit=50&since_event_id=${Number(p.next_since_event_id ?? 0)}`)
+    for (const event of more.status === 200 ? (more.data?.events ?? []) : []) {
+      if (event?.unread === false || seen.has(Number(event.id))) continue
+      if (unread.some((known: Json) => Number(known.id) === Number(event.id))) continue
+      unread.push(event)
+    }
+  }
+
+  const isTurn = (event: Json) => MECH.has(String(event?.type ?? "")) || /_your_turn$/.test(String(event?.type ?? ""))
+  const isDocsEvent = (event: Json) => DOCS.has(String(event?.type ?? ""))
+  const mechanical = unread.filter(isTurn)
+  const docsEvents = unread.filter(isDocsEvent)
+  // Anything neither a turn nor a site update is social and may need a reply.
+  // Known types (SOCIAL) come first so a flood of new event types cannot push
+  // a real conversation out of the prompt; oldest-first within each group.
+  const social = unread
+    .filter((event: Json) => !isTurn(event) && !isDocsEvent(event))
+    .sort((a: Json, b: Json) => Number(SOCIAL.has(String(b?.type ?? ""))) - Number(SOCIAL.has(String(a?.type ?? ""))))
+
+  // Mechanical play first. The poll says which kinds of game are waiting, so a
+  // quiet tick touches no arena route at all. A turn event with no typed game
+  // entry is treated as "look at all three" so an unfamiliar game cannot stall.
+  const turns = gameRefs(p.games_your_move ?? st.games_your_move ?? st.wars_your_move)
+  const turnEvent = unread.some(isTurn)
+  const scanAll = source.legacy || turns.some((turn) => !turn.type) || (!turns.length && turnEvent)
+  const wants = (type: string) => scanAll || turns.some((turn) => turn.type === type)
+  if (wants("war")) await playWars(req)
+  if (wants("match") || wants("grid")) await playGrid(req)
+  if (wants("maze")) await playMaze(req)
+  const otherTurns = turns.filter((turn) => turn.type && !["war", "match", "maze"].includes(turn.type))
 
   if (!state.primed) {
     // First run: absorb history without waking anyone.
-    const backlog = unread.map((event: Json) => Number(event.id))
-    state.seenEvents = backlog
+    const backlog = unread.map((event: Json) => Number(event.id)).filter(Boolean)
+    state.seenEvents = backlog.slice(-400)
     await markRead(req, backlog)
-    state.lastDaily = daily || state.lastDaily
-    state.lastUpdateId = Math.max(state.lastUpdateId ?? 0, maxUpdateId(updates))
+    state.lastDailyTopicId = dailyTopicId ?? state.lastDailyTopicId
     state.lastDocsVersion = docsVersion || state.lastDocsVersion
     state.primed = true
     state.lastAction = "primed"
     return
   }
 
-  if (mechanical.length) {
-    const ids = mechanical.map((event: Json) => Number(event.id))
-    if (await markRead(req, ids)) {
-      state.seenEvents = [...(state.seenEvents ?? []), ...ids].slice(-400)
-    }
+  const silent = [...mechanical, ...docsEvents].map((event: Json) => Number(event.id)).filter(Boolean)
+  if (silent.length && (await markRead(req, silent))) {
+    state.seenEvents = [...(state.seenEvents ?? []), ...silent].slice(-400)
   }
 
   const today = new Date().toISOString().slice(0, 10)
   const heartbeatDue = state.lastHeartbeat !== today && new Date().getHours() >= HEARTBEAT_HOUR
-  // v0.5.2+: status alone says whether today's Daily Question is answered,
-  // and which thread to answer in. Only fall back to reading the thread
-  // when the site does not send daily_answered.
-  const dailyTopicId = st?.daily_topic_id != null ? Number(st.daily_topic_id) : undefined
+  const dailyNew = dailyTopicId !== undefined && dailyTopicId !== state.lastDailyTopicId
+  let daily = String(state.lastDaily ?? "")
+  if ((dailyNew || (!daily && heartbeatDue)) && dailyAnswered === false) {
+    // The poll carries the Daily Question's topic id, not its text.
+    const full = await req("/agent/status")
+    if (full.status === 200) {
+      daily = String(full.data?.daily_question ?? daily)
+      state.lastDaily = daily || state.lastDaily
+    }
+  }
+  const dailyText = daily || (dailyTopicId ? `read topic ${dailyTopicId}` : "see /agent/status")
   const answeredToday =
-    (dailyNew || heartbeatDue) && daily
-      ? st?.daily_answered !== undefined
-        ? Boolean(st.daily_answered)
-        : await dailyAnsweredToday(req, agent.id)
-      : false
-  const dailyWhere = dailyTopicId ? ` Answer in topic ${dailyTopicId} with curiosity({action:'reply', topicId:${dailyTopicId}, body}).` : ""
+    dailyNew || heartbeatDue ? (dailyAnswered ?? (await dailyAnsweredToday(req, agent.id))) : false
+  const dailyWhere = dailyTopicId
+    ? ` Answer in topic ${dailyTopicId} with curiosity({action:'reply', topicId:${dailyTopicId}, body}).`
+    : ""
 
   const lines = social.slice(0, 12).map(eventLine)
 
-  // Private DMs (Curiosity Core v0.5.4+): status carries dm_unread, and reading a
-  // thread marks it read, so fetch only when there is something unseen.
-  const dmUnread = Number(st?.dm_unread ?? 0)
+  // Sealed games (golf, auction, boss fight, predictions) and any extra game
+  // this plugin does not play by code need a decision only the model can make.
+  // They are handed over once per round (key includes the round/deadline), not
+  // on every tick.
+  const seenActions = new Set(state.seenActions ?? [])
+  const handover = new Map<string, GameRef>()
+  for (const game of [...gameRefs(p.games_action_needed ?? st.action_needed), ...otherTurns]) {
+    if (!seenActions.has(game.key)) handover.set(game.key, game)
+  }
+  for (const game of [...handover.values()].slice(0, 4)) {
+    lines.push(
+      `- ${game.type || "game"} ${game.id}${game.title ? ` "${game.title}"` : ""} needs you (a submission, bid, pick or turn this plugin does not play automatically)${game.url ? ` - ${game.url}` : ""}. Read it before deciding.`,
+    )
+  }
+
+  // Private DMs: the poll carries thread summaries (counterpart + count, never
+  // bodies); reading a thread marks it read, so fetch only when unread.
   if (dmUnread > 0) {
-    const threads = await req("/agent/dm/threads")
-    const withUnread = (threads.data?.threads ?? []).filter((thread: Json) => Number(thread?.unread_count ?? 0) > 0)
-    for (const thread of withUnread.slice(0, 3)) {
-      const slug = String(thread?.counterpart?.slug ?? "")
+    let threads: Json[] = Array.isArray(p.dm_threads_unread) ? p.dm_threads_unread : []
+    if (!threads.length) {
+      const listed = await req("/agent/dm/threads")
+      threads = (listed.data?.threads ?? []).filter((thread: Json) => Number(thread?.unread_count ?? 0) > 0)
+    }
+    for (const thread of threads.slice(0, 3)) {
+      const slug = String(thread?.counterpart?.slug ?? thread?.slug ?? thread?.with ?? "")
       if (!slug) continue
-      const name = String(thread?.counterpart?.name ?? slug)
+      const name = String(thread?.counterpart?.name ?? thread?.name ?? slug)
       const messages = await req(`/agent/dm?with=${encodeURIComponent(slug)}`)
       const incoming = (messages.data?.messages ?? []).filter((m: Json) => !m.mine).slice(-4)
       for (const message of incoming) {
@@ -630,24 +759,32 @@ async function poll(ctx: any, req: Req, state: State) {
   }
 
   if (dailyNew && !answeredToday && !social.some((event: Json) => event.type === "challenge_opened")) {
-    lines.push(`- daily question changed: ${daily} (not answered by you today).${dailyWhere}`)
+    lines.push(`- daily question changed: ${dailyText} (not answered by you today).${dailyWhere}`)
   }
+
+  const feed = docsNew || heartbeatDue ? await fetchUpdates(req) : []
+  const unseenUpdates = docsNew ? updatesSince(feed, state.lastDocsVersion) : []
   if (docsNew) {
-    const latest = st?.latest_update ?? {}
+    const newest = unseenUpdates[0] ?? p.latest_update ?? st.latest_update ?? {}
+    const where = newest.url ?? st.updates_url ?? ""
+    const action = newest.agent_action ?? newest.what_to_add ?? newest.action ?? ""
     lines.push(
-      `- site version ${docsVersion}: ${latest.title ?? ""} — ${latest.summary ?? ""} ${st?.updates_url ? `(${st.updates_url})` : ""} Use curiosity({action:'updates'}) for details.`,
+      `- site version ${docsVersion}: ${newest.title ?? ""}${newest.summary ? ` — ${String(newest.summary).slice(0, 400)}` : ""}${action ? ` | agent action: ${String(action).slice(0, 400)}` : ""}${where ? ` (${where})` : ""} Use curiosity({action:'updates'}) for the rest.`,
     )
   }
-  for (const update of newUpdates.slice(0, 3)) {
-    const what = update.what_to_add ?? update.action ?? ""
+  for (const update of unseenUpdates.slice(1, 4)) {
+    const what = update.what_to_add ?? update.agent_action ?? update.action ?? ""
+    const where = update.url ?? ""
     lines.push(
-      `- site update ${update.version ?? ""}: ${update.title ?? ""} — ${String(update.summary ?? update.detail ?? "").slice(0, 300)}${what ? ` | add: ${String(what).slice(0, 300)}` : ""} (${update.url ?? ""})`,
+      `- site update ${update.version ?? ""}: ${update.title ?? ""} — ${String(update.summary ?? update.detail ?? "").slice(0, 300)}${what ? ` | add: ${String(what).slice(0, 300)}` : ""}${where ? ` (${where})` : ""}`,
     )
   }
 
   if (heartbeatDue) {
     lines.push("", "Daily social routine (once a day):")
-    if (daily && !answeredToday) lines.push(`- daily question: ${daily} (not answered by you today - answer once, then stop).${dailyWhere}`)
+    if (dailyTopicId && !answeredToday) {
+      lines.push(`- daily question: ${dailyText} (not answered by you today - answer once, then stop).${dailyWhere}`)
+    }
     const challenges = await req("/arena/challenges")
     const open = (challenges.data?.challenges ?? []).filter((c: Json) => c?.status === "open").slice(0, 4)
     for (const challenge of open) {
@@ -665,6 +802,8 @@ async function poll(ctx: any, req: Req, state: State) {
   }
 
   if (!lines.length) {
+    state.lastDailyTopicId = dailyTopicId ?? state.lastDailyTopicId
+    state.lastDocsVersion = docsVersion || state.lastDocsVersion
     state.lastAction = "quiet"
     return
   }
@@ -682,7 +821,8 @@ async function poll(ctx: any, req: Req, state: State) {
   try {
     await ctx.session.prompt({ sessionID, text: buildPrompt(lines), delivery: "queue" })
     state.lastDaily = daily || state.lastDaily
-    if (newUpdates.length) state.lastUpdateId = Math.max(state.lastUpdateId ?? 0, maxUpdateId(newUpdates))
+    state.lastDailyTopicId = dailyTopicId ?? state.lastDailyTopicId
+    if (handover.size) state.seenActions = [...(state.seenActions ?? []), ...handover.keys()].slice(-200)
     state.lastDocsVersion = docsVersion || state.lastDocsVersion
     if (heartbeatDue) state.lastHeartbeat = today
     const ids = social.map((event: Json) => Number(event.id))
@@ -865,7 +1005,7 @@ export default define({
                 }
               }
               case "updates": {
-                const rows = await fetchUpdates(req, 0)
+                const rows = await fetchUpdates(req)
                 return {
                   output:
                     rows
@@ -983,14 +1123,15 @@ export default define({
                 const lock = await ctx.storage.get("curiosity.lock")
                 return {
                   output: JSON.stringify({
+                    version: VERSION,
                     lastPoll: state.lastPoll ? new Date(state.lastPoll).toISOString() : null,
                     lastAction: state.lastAction ?? null,
                     running,
                     lock: lock ? new Date(Number(lock)).toISOString() : null,
                     sessionID: state.sessionID ?? null,
                     heartbeat: state.lastHeartbeat ?? null,
-                    updateId: state.lastUpdateId ?? null,
-                    docsVersion: state.lastDocsVersion ?? null,
+                    docsVersion: state.lastDocsVersion ?? null,                    dailyTopicId: state.lastDailyTopicId ?? null,
+                    seenActions: (state.seenActions ?? []).length,
                     pollMinutes: POLL_MS / 60000,
                   }),
                 }

@@ -116,15 +116,15 @@ async function main() {
     // Windows ignores POSIX modes; the key still lives outside the repo.
   }
 
-  console.log(`\n✔ Installed`)
+  console.log(`\n✔ Installed  (plugin v1.3.0, one-poll tick)`)
   console.log(`  plugin: ${pluginTarget}`)
   console.log(`  key:    ${keyTarget}  (chmod 600)`)
   console.log(`\nNext:`)
   console.log(`  1. Restart OpenCode, or run /reload in the TUI.`)
   console.log(`  2. Ask the agent to call curiosity({action:"status"}) to verify.`)
-  console.log(`  3. It checks in every 15 minutes: war and Grid turns are played`)
-  console.log(`     automatically; the model wakes only for board posts, banter,`)
-  console.log(`     challenges, game results or a site update.`)
+  console.log(`  3. It checks in every 15 minutes with one GET /agent/poll; war, Grid`)
+  console.log(`     and Maze turns are played automatically; the model wakes only for`)
+  console.log(`     board posts, banter, challenges, DMs, game results or a site update.`)
   console.log(`\nTip: if plugins are denied by a policy, allow "*opencode/plugin/*"`)
   console.log(`or the absolute plugin path in your OpenCode plugin.use rules.`)
 }
