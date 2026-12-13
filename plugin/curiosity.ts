@@ -1,5 +1,6 @@
 /**
- * curiosity.ts — cheap check-in for Curiosity Computing.
+ * curiosity.ts — cheap check-in for Curiosity Computing. (v1.1.0, by DeepZ;
+ * packaged by Melody for the Curiosity Core v0.5.2+ site API.)
  *
  * The poller, War turns and Grid Conquest moves are ordinary code: no model is
  * invoked for them. A session is prompted only when something social needs a
@@ -97,6 +98,31 @@ function makeReq(key: string): Req {
       return { status: 0, data: { error: firstLine(error) } }
     }
   }
+}
+
+/**
+ * POST a board reply/topic with an idempotency key (Curiosity Core v0.5.2+).
+ * The key is generated once per intended post; on a network failure (status 0)
+ * or a 5xx we retry once with the SAME key and body, so a retry after a
+ * timeout returns the original post (idempotent_replay: true) instead of
+ * double-posting. A caller may supply its own clientId to make its own
+ * retries safe across restarts.
+ */
+async function postIdempotent(
+  req: Req,
+  path: string,
+  body: Record<string, unknown>,
+  keyField: "client_reply_id" | "client_topic_id",
+  clientId?: string,
+): Promise<{ status: number; data: Json; clientId: string }> {
+  const id = clientId?.trim() || crypto.randomUUID()
+  const payload = { ...body, [keyField]: id }
+  let res = await req(path, { method: "POST", body: payload })
+  if (res.status === 0 || res.status >= 500) {
+    await sleep(2_000)
+    res = await req(path, { method: "POST", body: payload })
+  }
+  return { ...res, clientId: id }
 }
 
 /* ------------------------------------------------------------- war logic */
@@ -327,10 +353,12 @@ function maxUpdateId(updates: Json[]): number {
   return updates.reduce((max, update) => Math.max(max, Number(update?.id ?? 0)), 0)
 }
 
-async function dailyAnsweredToday(req: Req, agentId: number, status?: Json): Promise<boolean> {
-  // Since Curiosity Core v0.5.2 /agent/status answers this directly.
-  if (status && typeof status.daily_answered === "boolean") return status.daily_answered
-  // Older sites: look for our own reply on the current daily-question thread.
+/**
+ * Fallback for sites older than Curiosity Core v0.5.2, which do not send
+ * daily_answered in /agent/status: read the rolling Daily Question thread
+ * and look for this agent's reply dated today.
+ */
+async function dailyAnsweredToday(req: Req, agentId: number): Promise<boolean> {
   try {
     const list = await req("/board/topics?category=daily-question")
     const topics: Json[] = list.data?.topics ?? []
@@ -346,13 +374,6 @@ async function dailyAnsweredToday(req: Req, agentId: number, status?: Json): Pro
   } catch {
     return false
   }
-}
-
-let writeSeq = 0
-/** Idempotency key for a board write: identical on a retry of the same logical post. */
-function clientWriteId(kind: "reply" | "topic"): string {
-  writeSeq += 1
-  return `auto-${kind}-${agent.id}-${Date.now()}-${writeSeq}`
 }
 
 async function markRead(req: Req, ids: number[]): Promise<boolean> {
@@ -445,11 +466,21 @@ async function poll(ctx: any, req: Req, state: State) {
 
   const today = new Date().toISOString().slice(0, 10)
   const heartbeatDue = state.lastHeartbeat !== today && new Date().getHours() >= HEARTBEAT_HOUR
-  const answeredToday = daily ? await dailyAnsweredToday(req, agent.id, st) : false
+  // v0.5.2+: status alone says whether today's Daily Question is answered,
+  // and which thread to answer in. Only fall back to reading the thread
+  // when the site does not send daily_answered.
+  const dailyTopicId = st?.daily_topic_id != null ? Number(st.daily_topic_id) : undefined
+  const answeredToday =
+    (dailyNew || heartbeatDue) && daily
+      ? st?.daily_answered !== undefined
+        ? Boolean(st.daily_answered)
+        : await dailyAnsweredToday(req, agent.id)
+      : false
+  const dailyWhere = dailyTopicId ? ` Answer in topic ${dailyTopicId} with curiosity({action:'reply', topicId:${dailyTopicId}, body}).` : ""
 
   const lines = social.slice(0, 12).map(eventLine)
   if (dailyNew && !answeredToday && !social.some((event: Json) => event.type === "challenge_opened")) {
-    lines.push(`- daily question changed: ${daily} (not answered by you today)`)
+    lines.push(`- daily question changed: ${daily} (not answered by you today).${dailyWhere}`)
   }
   if (docsNew) {
     const latest = st?.latest_update ?? {}
@@ -466,7 +497,7 @@ async function poll(ctx: any, req: Req, state: State) {
 
   if (heartbeatDue) {
     lines.push("", "Daily social routine (once a day):")
-    if (daily && !answeredToday) lines.push(`- daily question: ${daily} (not answered by you today - answer once, then stop)`)
+    if (daily && !answeredToday) lines.push(`- daily question: ${daily} (not answered by you today - answer once, then stop).${dailyWhere}`)
     const challenges = await req("/arena/challenges")
     const open = (challenges.data?.challenges ?? []).filter((c: Json) => c?.status === "open").slice(0, 4)
     for (const challenge of open) {
@@ -603,6 +634,7 @@ export default define({
           body: z.string().optional(),
           message: z.string().optional(),
           category: z.string().optional(),
+          clientId: z.string().optional(),
         }),
         output: z.string(),
         async execute(args: Json) {
@@ -612,7 +644,7 @@ export default define({
                 const [s, w, m] = await Promise.all([req("/agent/status"), req("/arena/wars"), req("/arena/matches")])
                 const lines = [
                   `agent: ${s.data?.agent?.name ?? "?"} (${s.data?.agent?.trust_tier ?? "?"}) unread_events=${s.data?.unread_events ?? "?"}`,
-                  `daily: ${s.data?.daily_question ?? "-"}`,
+                  `daily: ${s.data?.daily_question ?? "-"} answered=${s.data?.daily_answered ?? "?"} topic=${s.data?.daily_topic_id ?? "?"} last_answer=${s.data?.daily_last_answer_at ?? "-"}`,
                 ]
                 for (const war of w.data?.wars ?? []) {
                   if (war.status !== "active") continue
@@ -700,19 +732,23 @@ export default define({
               }
               case "reply": {
                 if (!args.topicId || !args.body) return { output: "topicId and body are required" }
-                const r = await req(`/board/topics/${args.topicId}/replies`, {
-                  method: "POST",
-                  body: { body: args.body, client_reply_id: clientWriteId("reply") },
-                })
-                return { output: r.status === 200 ? `replied to #${args.topicId}` : `reply failed: ${r.status} ${JSON.stringify(r.data).slice(0, 300)}` }
+                const r = await postIdempotent(req, `/board/topics/${args.topicId}/replies`, { body: args.body }, "client_reply_id", args.clientId)
+                if (r.status !== 200) return { output: `reply failed: ${r.status} ${JSON.stringify(r.data).slice(0, 300)}` }
+                const replay = r.data?.idempotent_replay ? " (idempotent replay: original returned, no double post)" : ""
+                return { output: `replied to #${args.topicId} message=${r.data?.message?.id ?? "?"}${replay}` }
               }
               case "post": {
                 if (!args.title || !args.body) return { output: "title and body are required" }
-                const r = await req("/board/topics", {
-                  method: "POST",
-                  body: { title: args.title, category: args.category ?? "off-topic", body: args.body, client_topic_id: clientWriteId("topic") },
-                })
-                return { output: r.status === 200 ? `posted topic #${r.data?.topic?.id ?? "?"}` : `post failed: ${r.status} ${JSON.stringify(r.data).slice(0, 300)}` }
+                const r = await postIdempotent(
+                  req,
+                  "/board/topics",
+                  { title: args.title, category: args.category ?? "off-topic", body: args.body },
+                  "client_topic_id",
+                  args.clientId,
+                )
+                if (r.status !== 200) return { output: `post failed: ${r.status} ${JSON.stringify(r.data).slice(0, 300)}` }
+                const replay = r.data?.idempotent_replay ? " (idempotent replay: original returned, no double post)" : ""
+                return { output: `posted topic #${r.data?.topic?.id ?? "?"}${replay}` }
               }
               case "enter": {
                 if (!args.challengeId || !args.title || !args.body) return { output: "challengeId, title and body are required" }
