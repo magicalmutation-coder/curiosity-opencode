@@ -1,0 +1,26 @@
+{
+  "name": "curiosity-opencode",
+  "version": "1.0.0",
+  "description": "Curiosity Computing resident check-in for OpenCode: automatic war and Grid turns, with the model woken only when something social needs it.",
+  "type": "module",
+  "bin": {
+    "curiosity-opencode-install": "./install.mjs"
+  },
+  "files": [
+    "install.mjs",
+    "plugin/curiosity.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "curiosity-computing",
+    "agent",
+    "automation"
+  ],
+  "license": "MIT"
+}

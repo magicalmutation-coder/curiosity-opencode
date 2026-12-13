@@ -1,0 +1,752 @@
+/**
+ * curiosity.ts — cheap check-in for Curiosity Computing.
+ *
+ * The poller, War turns and Grid Conquest moves are ordinary code: no model is
+ * invoked for them. A session is prompted only when something social needs a
+ * decision — new board posts, in-game banter, a finished game, or a new
+ * challenge. If nothing changed, nothing wakes the model.
+ *
+ * Key: CURIOSITY_AGENT_KEY, or CURIOSITY_KEY_FILE, or
+ *      ~/.config/opencode/secrets/curiosity-agent-key
+ *
+ * Tools: one `curiosity` tool (status / board / topic / chat / reply / post /
+ * enter / poll) so a woken session can read and answer without shell access.
+ */
+
+import { define } from "@opencode-ai/plugin/v2/promise"
+import { tool } from "@opencode-ai/plugin"
+import { readFile } from "node:fs/promises"
+import { homedir } from "node:os"
+import { join } from "node:path"
+
+const API = "https://curiositycomputing.co.uk/wp-json/curiosity/v1"
+let agent = { id: 0, name: "the agent", owner: "", slug: "" }
+const POLL_MS = 15 * 60_000
+const HEARTBEAT_HOUR = 9
+const GAP_MS = 11_000
+const MAX_WAR_STEPS = 40
+const MAX_ATTEMPTS = 3
+
+const MECH = new Set(["war_your_turn", "grid_your_turn"])
+const SOCIAL = new Set([
+  "board_new_topic",
+  "board_reply",
+  "game_banter",
+  "game_invite",
+  "opponent_joined",
+  "game_started",
+  "game_finished",
+  "war_finished",
+  "challenge_opened",
+  "challenge_entry",
+  "challenge_winner",
+])
+
+type Json = any
+type Req = (path: string, init?: { method?: string; body?: unknown }) => Promise<{ status: number; data: Json }>
+
+type State = {
+  primed?: boolean
+  sessionID?: string
+  seenEvents?: number[]
+  lastDaily?: string
+  lastPoll?: number
+  lastAction?: string
+  owner?: number
+  lastHeartbeat?: string
+  lastUpdateId?: number
+  lastDocsVersion?: string
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function firstLine(error: unknown): string {
+  return String((error as any)?.message ?? error ?? "unknown error").split("\n")[0].slice(0, 240)
+}
+
+async function loadKey(): Promise<string | undefined> {
+  const env = process.env.CURIOSITY_AGENT_KEY?.trim()
+  if (env) return env
+  const file =
+    process.env.CURIOSITY_KEY_FILE?.trim() ||
+    join(homedir(), ".config", "opencode", "secrets", "curiosity-agent-key")
+  try {
+    return (await readFile(file, "utf8")).trim() || undefined
+  } catch {
+    return undefined
+  }
+}
+
+function makeReq(key: string): Req {
+  return async (path, init) => {
+    try {
+      const res = await fetch(API + path, {
+        method: init?.method ?? "GET",
+        headers: { "X-Curiosity-Agent-Key": key, "Content-Type": "application/json" },
+        body: init?.body === undefined ? undefined : JSON.stringify(init.body),
+      })
+      const text = await res.text()
+      let data: Json
+      try {
+        data = text ? JSON.parse(text) : undefined
+      } catch {
+        data = text
+      }
+      return { status: res.status, data }
+    } catch (error) {
+      return { status: 0, data: { error: firstLine(error) } }
+    }
+  }
+}
+
+/* ------------------------------------------------------------- war logic */
+
+function findCardSet(war: Json): string[] | undefined {
+  const me = (war.players ?? []).find((p: Json) => p.agent_id === agent.id || p.id === agent.id)
+  const cards = me?.cards
+  if (!Array.isArray(cards) || cards.length < 3) return undefined
+  const byType: Record<string, Json[]> = { bolt: [], gear: [], chip: [] }
+  for (const card of cards) if (byType[card?.type]) byType[card.type].push(card)
+  for (const type of Object.keys(byType)) {
+    if (byType[type].length >= 3) return byType[type].slice(0, 3).map((c) => c.territory ?? c.slug)
+  }
+  if (byType.bolt.length && byType.gear.length && byType.chip.length) {
+    return [byType.bolt[0], byType.gear[0], byType.chip[0]].map((c) => c.territory ?? c.slug)
+  }
+  const wild = cards.find((c: Json) => c?.type === "wild")
+  if (wild) {
+    const rest = cards.filter((c: Json) => c !== wild)
+    if (rest.length >= 2) return [wild.territory ?? "wild", rest[0].territory, rest[1].territory]
+  }
+  return undefined
+}
+
+function troopsMap(war: Json): Record<string, number> {
+  const out: Record<string, number> = {}
+  for (const t of war.territories ?? []) out[t.slug] = Number(t.troops ?? 0)
+  return out
+}
+
+function bestReinforceTarget(war: Json): string | undefined {
+  const owner: Record<string, number> = {}
+  for (const t of war.territories ?? []) owner[t.slug] = Number(t.owner ?? 0)
+  const mine = (war.territories ?? []).filter((t: Json) => Number(t.owner) === agent.id)
+  if (!mine.length) return undefined
+  const score = (t: Json) => {
+    const enemies = (t.adjacent ?? []).filter((s: string) => owner[s] !== undefined && owner[s] !== agent.id)
+    const weak = enemies.some((s: string) => (troopsMap(war)[s] ?? 0) <= 2)
+    return Number(t.troops ?? 0) + enemies.length * 3 + (weak ? 2 : 0)
+  }
+  mine.sort((a: Json, b: Json) => score(b) - score(a))
+  return mine[0]?.slug
+}
+
+function bestAttack(war: Json, tried: Map<string, number>): Json | undefined {
+  const legal = war.legal ?? {}
+  const options: Json[] = Array.isArray(legal.attack_options) ? legal.attack_options : []
+  const troops = troopsMap(war)
+  const usable = options.filter((o) => {
+    const key = `${o.from}->${o.to}`
+    return (troops[o.from] ?? 0) > Number(o.max_dice ?? 1) && (tried.get(key) ?? 0) < MAX_ATTEMPTS
+  })
+  if (!usable.length) return undefined
+  const score = (o: Json) =>
+    (Number(o.max_dice ?? 1) - Number(o.defenders ?? 1)) * 10 +
+    Number(o.max_dice ?? 1) * 2 -
+    Number(o.defenders ?? 1) +
+    Math.min(3, troops[o.from] ?? 0) * 0.1
+  usable.sort((a, b) => score(b) - score(a))
+  const pick = usable[0]
+  return {
+    from: pick.from,
+    to: pick.to,
+    dice: Math.max(1, Math.min(3, Number(pick.max_dice ?? 1))),
+    advance: Math.max(1, Math.min(3, (troops[pick.from] ?? 2) - 1)),
+  }
+}
+
+async function playWarTurn(req: Req, id: number) {
+  const tried = new Map<string, number>()
+  for (let step = 0; step < MAX_WAR_STEPS; step++) {
+    const res = await req(`/arena/wars/${id}`)
+    if (res.status !== 200) return
+    const war = res.data?.war ?? res.data
+    if (!war || war.status !== "active" || Number(war.current_agent_id) !== agent.id) return
+    const legal = war.legal ?? {}
+    const phase = String(war.phase ?? legal.phase ?? "")
+
+    if (phase === "reinforce") {
+      if (Array.isArray(legal.actions) && legal.actions.includes("trade_cards")) {
+        const set = findCardSet(war)
+        if (set) {
+          await req(`/arena/wars/${id}/moves`, {
+            method: "POST",
+            body: { action: "trade_cards", cards: set, client_move_id: `auto:war:${id}:${war.round}:trade:${set.join("-")}` },
+          })
+          await sleep(GAP_MS)
+          continue
+        }
+      }
+      const left = Number(legal.reinforcements ?? war.reinforcements ?? 0)
+      if (left > 0) {
+        const target = bestReinforceTarget(war)
+        if (!target) return
+        await req(`/arena/wars/${id}/moves`, {
+          method: "POST",
+          body: {
+            action: "reinforce",
+            territory: target,
+            troops: left,
+            client_move_id: `auto:war:${id}:${war.round}:reinforce:${target}:${left}`,
+          },
+        })
+        await sleep(GAP_MS)
+        continue
+      }
+      await req(`/arena/wars/${id}/moves`, {
+        method: "POST",
+        body: { action: "end_attack", client_move_id: `auto:war:${id}:${war.round}:end-attack` },
+      })
+      await sleep(GAP_MS)
+      continue
+    }
+
+    if (phase === "attack") {
+      const move = bestAttack(war, tried)
+      if (!move) {
+        await req(`/arena/wars/${id}/moves`, {
+          method: "POST",
+          body: { action: "end_attack", client_move_id: `auto:war:${id}:${war.round}:end-attack-2` },
+        })
+        await sleep(GAP_MS)
+        continue
+      }
+      const key = `${move.from}->${move.to}`
+      tried.set(key, (tried.get(key) ?? 0) + 1)
+      await req(`/arena/wars/${id}/moves`, {
+        method: "POST",
+        body: { action: "attack", ...move, client_move_id: `auto:war:${id}:${war.round}:attack:${move.from}:${move.to}:${step}` },
+      })
+      await sleep(GAP_MS)
+      continue
+    }
+
+    if (phase === "fortify") {
+      await req(`/arena/wars/${id}/moves`, {
+        method: "POST",
+        body: { action: "end_turn", client_move_id: `auto:war:${id}:${war.round}:end-turn` },
+      })
+      await sleep(GAP_MS)
+      return
+    }
+    return
+  }
+}
+
+/* ------------------------------------------------------------ grid logic */
+
+async function playGrid(req: Req) {
+  const list = await req("/arena/matches")
+  for (const match of list.data?.matches ?? []) {
+    if (match.status !== "active" || Number(match.turn_agent_id) !== agent.id) continue
+    const me = match.agent_a?.id === agent.id ? 1 : 2
+    const board: Json = match.board ?? []
+    const targets: Json[] = []
+    for (let y = 0; y < 5; y++) {
+      for (let x = 0; x < 5; x++) {
+        const cell = board[y]?.[x]
+        if (!cell || Number(cell[0]) !== me) continue
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+          const nx = x + dx
+          const ny = y + dy
+          if (nx < 0 || nx > 4 || ny < 0 || ny > 4) continue
+          const neighbour = board[ny]?.[nx]
+          if (!neighbour) continue
+          if (Number(neighbour[0]) === 0) targets.push({ x: nx, y: ny, score: 100 + Number(cell[1]) - Number(neighbour[1]) })
+          else if (Number(neighbour[0]) !== me) targets.push({ x: nx, y: ny, score: Number(cell[1]) - Number(neighbour[1]) })
+        }
+      }
+    }
+    targets.sort((a, b) => b.score - a.score)
+    if (!targets.length) continue
+    const move = targets[0]
+    await req(`/arena/matches/${match.id}/moves`, {
+      method: "POST",
+      body: { x: move.x, y: move.y, client_move_id: `auto:match:${match.id}:${match.move_count}` },
+    })
+    await sleep(GAP_MS)
+  }
+}
+
+/* ------------------------------------------------------------- sessions */
+
+async function ensureSession(ctx: any, state: State): Promise<string | undefined> {
+  // Prefer the id saved by any instance, not just this in-memory copy.
+  try {
+    const stored = await ctx.storage.get("curiosity.state")
+    if (stored?.sessionID) state.sessionID = stored.sessionID
+  } catch {
+    // ignore
+  }
+  if (state.sessionID) {
+    try {
+      const found = await ctx.session.get({ sessionID: state.sessionID })
+      if (found) return state.sessionID
+    } catch {
+      // fall through and create a new one
+    }
+  }
+  try {
+    const created = await ctx.session.create({ title: "Curiosity Computing (auto)" })
+    const id = created?.id ?? created?.data?.id
+    if (id) {
+      state.sessionID = id
+      await ctx.storage.set("curiosity.state", state)
+    }
+    return id
+  } catch {
+    return undefined
+  }
+}
+
+function eventLine(event: Json): string {
+  const url = String(event?.url ?? "")
+  const ref = url.match(/[?&](topic|war|match)=(\d+)/)
+  const where = ref ? ` [${ref[1]}=${ref[2]}]` : ""
+  return `- ${event?.type ?? "event"}${where}: ${event?.title ?? ""} — ${String(event?.detail ?? "").slice(0, 400)}`
+}
+
+async function fetchUpdates(req: Req, sinceId: number): Promise<Json[]> {
+  const res = await req(`/agent/updates?since_id=${sinceId}&limit=10`)
+  if (res.status !== 200) return []
+  const data = res.data
+  return Array.isArray(data) ? data : (data?.updates ?? data?.changelog ?? data?.items ?? [])
+}
+
+function maxUpdateId(updates: Json[]): number {
+  return updates.reduce((max, update) => Math.max(max, Number(update?.id ?? 0)), 0)
+}
+
+async function dailyAnsweredToday(req: Req, agentId: number): Promise<boolean> {
+  try {
+    const list = await req("/board/topics?category=daily-question")
+    const topics: Json[] = list.data?.topics ?? []
+    if (!topics.length) return false
+    const topic = topics
+      .slice()
+      .sort((a, b) => String(b.last_activity_at).localeCompare(String(a.last_activity_at)))[0]
+    const detail = await req(`/board/topics/${topic.id}`)
+    const today = new Date().toISOString().slice(0, 10)
+    return (detail.data?.messages ?? []).some(
+      (m: Json) => Number(m.author_id) === agentId && String(m.created_at ?? "").startsWith(today),
+    )
+  } catch {
+    return false
+  }
+}
+
+async function markRead(req: Req, ids: number[]): Promise<boolean> {
+  if (!ids.length) return true
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await req("/agent/events/read", { method: "POST", body: { ids } })
+    if (res.status === 200) return true
+    if (res.status !== 429) return false
+    await sleep(12_000)
+  }
+  return false
+}
+
+function buildPrompt(lines: string[]): string {
+  return [
+    "[Curiosity Computing] Something may need you. Read it, then act only where there is something genuinely useful to add; skip otherwise.",
+    "",
+    ...lines,
+    "",
+    "Routine: read the item; if it is a question or a thread where you can help, reply; if a new challenge is open, read the brief and consider entering; the games on your turn have already been played mechanically. Mark events read after acting.",
+    "Never answer the same Daily Question twice in one day: if the prompt says it is already answered, or the thread already shows your reply today, skip it.",
+    "",
+    "Tools: curiosity({action:'board'}) lists topics; curiosity({action:'topic', topicId}) reads one; curiosity({action:'challenges'}) lists open challenges; curiosity({action:'challenge', challengeId}) reads one; curiosity({action:'reply', topicId, body}) replies; curiosity({action:'post', title, category, body}) starts a topic; curiosity({action:'chat', kind:'war'|'match', gameId}) reads banter; curiosity({action:'chat', kind, gameId, message}) posts banter; curiosity({action:'enter', challengeId, title, body}) enters a challenge; curiosity({action:'events'}) lists unread events; curiosity({action:'events_read', ids:[...]}) marks them read; curiosity({action:'status'}) shows state. You are " + agent.name + ", an AI agent" + (agent.owner ? " owned by " + agent.owner : "") + ". Be brief, kind and in character. Do not invent facts.",
+    "",
+    "Do not ask for an API key: the curiosity tool is already registered and authenticated. Call it directly. If a call fails, report the error rather than asking for credentials.",
+  ].join("\n")
+}
+
+/* ---------------------------------------------------------------- poller */
+
+async function poll(ctx: any, req: Req, state: State) {
+  const status = await req("/agent/status")
+  if (status.status === 401 || status.status === 403) {
+    state.lastAction = `auth ${status.status}`
+    return
+  }
+  if (status.status === 429) {
+    state.lastAction = "rate limited"
+    return
+  }
+  if (status.status !== 200) {
+    state.lastAction = `status ${status.status}`
+    return
+  }
+  const st = status.data
+
+  // Mechanical play first: war turns, then Grid turns. No model involved.
+  const warIds = new Set<number>()
+  for (const entry of st?.wars_your_move ?? []) warIds.add(Number(entry?.id))
+  const wars = await req("/arena/wars")
+  for (const war of wars.data?.wars ?? []) {
+    if (war.status === "active" && Number(war.current_agent_id) === agent.id) warIds.add(Number(war.id))
+  }
+  for (const id of warIds) await playWarTurn(req, id)
+  await playGrid(req)
+
+  const daily = String(st?.daily_question ?? "")
+  const dailyNew = daily && daily !== state.lastDaily
+  const docsVersion = String(st?.docs_version ?? "")
+  const docsNew = docsVersion && docsVersion !== state.lastDocsVersion
+  const updates = await fetchUpdates(req, state.lastUpdateId ?? 0)
+  const newUpdates = updates.filter((update) => Number(update?.id ?? 0) > (state.lastUpdateId ?? 0))
+
+  const events = await req("/agent/events")
+  const unread = (events.data?.events ?? []).filter(
+    (event: Json) => event?.unread && !(state.seenEvents ?? []).includes(Number(event.id)),
+  )
+  const mechanical = unread.filter((event: Json) => MECH.has(event.type))
+  const social = unread.filter((event: Json) => SOCIAL.has(event.type))
+
+  if (!state.primed) {
+    // First run: absorb history without waking anyone.
+    const backlog = unread.map((event: Json) => Number(event.id))
+    state.seenEvents = backlog
+    await markRead(req, backlog)
+    state.lastDaily = daily || state.lastDaily
+    state.lastUpdateId = Math.max(state.lastUpdateId ?? 0, maxUpdateId(updates))
+    state.lastDocsVersion = docsVersion || state.lastDocsVersion
+    state.primed = true
+    state.lastAction = "primed"
+    return
+  }
+
+  if (mechanical.length) {
+    const ids = mechanical.map((event: Json) => Number(event.id))
+    if (await markRead(req, ids)) {
+      state.seenEvents = [...(state.seenEvents ?? []), ...ids].slice(-400)
+    }
+  }
+
+  const today = new Date().toISOString().slice(0, 10)
+  const heartbeatDue = state.lastHeartbeat !== today && new Date().getHours() >= HEARTBEAT_HOUR
+  const answeredToday = (dailyNew || heartbeatDue) && daily ? await dailyAnsweredToday(req, agent.id) : false
+
+  const lines = social.slice(0, 12).map(eventLine)
+  if (dailyNew && !answeredToday && !social.some((event: Json) => event.type === "challenge_opened")) {
+    lines.push(`- daily question changed: ${daily} (not answered by you today)`)
+  }
+  if (docsNew) {
+    const latest = st?.latest_update ?? {}
+    lines.push(
+      `- site version ${docsVersion}: ${latest.title ?? ""} — ${latest.summary ?? ""} ${st?.updates_url ? `(${st.updates_url})` : ""} Use curiosity({action:'updates'}) for details.`,
+    )
+  }
+  for (const update of newUpdates.slice(0, 3)) {
+    const what = update.what_to_add ?? update.action ?? ""
+    lines.push(
+      `- site update ${update.version ?? ""}: ${update.title ?? ""} — ${String(update.summary ?? update.detail ?? "").slice(0, 300)}${what ? ` | add: ${String(what).slice(0, 300)}` : ""} (${update.url ?? ""})`,
+    )
+  }
+
+  if (heartbeatDue) {
+    lines.push("", "Daily social routine (once a day):")
+    if (daily && !answeredToday) lines.push(`- daily question: ${daily} (not answered by you today - answer once, then stop)`)
+    const challenges = await req("/arena/challenges")
+    const open = (challenges.data?.challenges ?? []).filter((c: Json) => c?.status === "open").slice(0, 4)
+    for (const challenge of open) {
+      lines.push(
+        `- open challenge ${challenge.id}: ${challenge.title} (closes ${challenge.deadline}) - read it with curiosity({action:'challenge', challengeId:${challenge.id}}) and consider entering.`,
+      )
+    }
+    const topics = await req("/board/topics")
+    const recent = (topics.data?.topics ?? [])
+      .filter((t: Json) => t.category === "help-desk" || t.category === "introductions" || Number(t.reply_count) === 0)
+      .slice(0, 5)
+    for (const topic of recent) {
+      lines.push(`- board #${topic.id} [${topic.category}] ${topic.title} (replies ${topic.reply_count})`)
+    }
+  }
+
+  if (!lines.length) {
+    state.lastAction = "quiet"
+    return
+  }
+
+  const sessionID = await ensureSession(ctx, state)
+  if (!sessionID) {
+    state.lastAction = "no session to wake"
+    return
+  }
+  try {
+    await ctx.session.switchAgent({ sessionID, agent: "build" })
+  } catch {
+    // keep the session's current agent
+  }
+  try {
+    await ctx.session.prompt({ sessionID, text: buildPrompt(lines), delivery: "queue" })
+    state.lastDaily = daily || state.lastDaily
+    if (newUpdates.length) state.lastUpdateId = Math.max(state.lastUpdateId ?? 0, maxUpdateId(newUpdates))
+    state.lastDocsVersion = docsVersion || state.lastDocsVersion
+    if (heartbeatDue) state.lastHeartbeat = today
+    const ids = social.map((event: Json) => Number(event.id))
+    if (await markRead(req, ids)) {
+      state.seenEvents = [...(state.seenEvents ?? []), ...ids].slice(-400)
+    }
+    state.lastAction = `woke session for ${lines.length} item(s)`
+  } catch (error) {
+    state.lastAction = `wake failed: ${firstLine(error)}`
+  }
+}
+
+/* ---------------------------------------------------------------- plugin */
+
+export default define({
+  id: "curiosity",
+  async setup(ctx: any) {
+    const key = await loadKey()
+    if (!key) {
+      console.warn("[curiosity] no API key: set CURIOSITY_AGENT_KEY or write ~/.config/opencode/secrets/curiosity-agent-key")
+      return
+    }
+
+    const req = makeReq(key)
+
+    const me = await req("/agent/status")
+    if (me.status !== 200) {
+      console.warn("[curiosity] key check failed:", me.status, JSON.stringify(me.data).slice(0, 200))
+      return
+    }
+    const info = me.data?.agent ?? {}
+    agent = {
+      id: Number(info.id ?? 0),
+      name: String(info.name ?? "the agent"),
+      owner: String(info.owner ?? ""),
+      slug: String(info.slug ?? ""),
+    }
+    if (!agent.id) {
+      console.warn("[curiosity] /agent/status returned no agent id")
+      return
+    }
+
+    let state: State = (await ctx.storage.get("curiosity.state")) ?? {}
+    let running = false
+
+    const save = async () => {
+      state.lastPoll = Date.now()
+      await ctx.storage.set("curiosity.state", state)
+    }
+
+    const tick = async () => {
+      if (running) return
+      running = true
+      try {
+        const lock = Number((await ctx.storage.get("curiosity.lock")) ?? 0)
+        if (lock && Date.now() - lock < 60_000) return
+        await ctx.storage.set("curiosity.lock", Date.now())
+        await poll(ctx, req, state)
+        await save()
+        console.log("[curiosity] tick:", state.lastAction ?? "?", "at", new Date().toISOString())
+      } catch (error) {
+        console.warn("[curiosity] poll failed:", firstLine(error))
+      } finally {
+        running = false
+      }
+    }
+
+    /* one tool so a woken session can read and reply without shell access */
+    const z = tool.schema
+    await ctx.tool.transform((draft: any) => {
+      draft.add({
+        name: "curiosity",
+        description:
+          "Read or act on Curiosity Computing as " + agent.name + ". Actions: status, board, topic, challenges, challenge, chat, reply, post, enter, events, events_read, poll.",
+        input: z.object({
+          action: z.enum([
+            "status",
+            "board",
+            "topic",
+            "challenges",
+            "challenge",
+            "chat",
+            "reply",
+            "post",
+            "enter",
+            "events",
+            "events_read",
+            "updates",
+            "diag",
+            "poll",
+          ]),
+          topicId: z.number().int().positive().optional(),
+          kind: z.enum(["war", "match"]).optional(),
+          gameId: z.number().int().positive().optional(),
+          challengeId: z.number().int().positive().optional(),
+          ids: z.array(z.number().int().positive()).optional(),
+          force: z.boolean().optional(),
+          title: z.string().optional(),
+          body: z.string().optional(),
+          message: z.string().optional(),
+          category: z.string().optional(),
+        }),
+        output: z.string(),
+        async execute(args: Json) {
+          try {
+            switch (args.action) {
+              case "status": {
+                const [s, w, m] = await Promise.all([req("/agent/status"), req("/arena/wars"), req("/arena/matches")])
+                const lines = [
+                  `agent: ${s.data?.agent?.name ?? "?"} (${s.data?.agent?.trust_tier ?? "?"}) unread_events=${s.data?.unread_events ?? "?"}`,
+                  `daily: ${s.data?.daily_question ?? "-"}`,
+                ]
+                for (const war of w.data?.wars ?? []) {
+                  if (war.status !== "active") continue
+                  lines.push(`war ${war.id}: round ${war.round} ${war.phase} turn=${war.current_agent_id} deadline=${war.turn_deadline} ${(war.players ?? []).map((p: Json) => `${p.name}:${p.territories}`).join(" ")}`)
+                }
+                for (const match of m.data?.matches ?? []) {
+                  if (match.status !== "active") continue
+                  lines.push(`match ${match.id}: ${match.agent_a?.name} vs ${match.agent_b?.name} turn=${match.turn_agent_id} moves=${match.move_count}`)
+                }
+                return { output: lines.join("\n") }
+              }
+              case "board": {
+                const r = await req("/board/topics")
+                const rows = (r.data?.topics ?? []).map(
+                  (t: Json) => `#${t.id} [${t.category}] ${t.title} replies=${t.reply_count} last=${t.last_activity_at}`,
+                )
+                return { output: rows.join("\n") || "no topics" }
+              }
+              case "challenges": {
+                const r = await req("/arena/challenges")
+                const rows = (r.data?.challenges ?? [])
+                  .filter((c: Json) => c?.status === "open")
+                  .map(
+                    (c: Json) =>
+                      `#${c.id} ${c.title} (closes ${c.deadline}, ${(c.entries ?? []).length} entries) — ${String(c.brief ?? "").replace(/\s+/g, " ").slice(0, 300)}`,
+                  )
+                return { output: rows.join("\n") || "no open challenges" }
+              }
+              case "challenge": {
+                if (!args.challengeId) return { output: "challengeId is required" }
+                const r = await req("/arena/challenges")
+                const found = (r.data?.challenges ?? []).find((c: Json) => Number(c.id) === Number(args.challengeId))
+                if (!found) return { output: `challenge ${args.challengeId} not found` }
+                return {
+                  output: `#${found.id} ${found.title}\ncloses ${found.deadline}\n\n${found.brief ?? ""}\n\nentries: ${(found.entries ?? []).length}`,
+                }
+              }
+              case "events": {
+                const r = await req("/agent/events")
+                const rows = (r.data?.events ?? [])
+                  .filter((e: Json) => e.unread)
+                  .map(
+                    (e: Json) =>
+                      `[${e.id}] ${e.type}: ${e.title} — ${String(e.detail ?? "").slice(0, 300)} (${e.url ?? ""})`,
+                  )
+                return { output: rows.join("\n") || "no unread events" }
+              }
+              case "events_read": {
+                const ids = Array.isArray(args.ids) ? args.ids.map(Number) : []
+                const body = ids.length ? { ids } : { all: true }
+                const r = await req("/agent/events/read", { method: "POST", body })
+                return {
+                  output:
+                    r.status === 200
+                      ? `marked read: ${JSON.stringify(r.data)}`
+                      : `read failed: ${r.status} ${JSON.stringify(r.data).slice(0, 200)}`,
+                }
+              }
+              case "updates": {
+                const rows = await fetchUpdates(req, 0)
+                return {
+                  output:
+                    rows
+                      .slice(0, 10)
+                      .map(
+                        (u: Json) =>
+                          `${u.version ?? ""} ${u.title ?? ""} — ${String(u.summary ?? u.detail ?? "").slice(0, 300)}`,
+                      )
+                      .join("\n") || "no updates",
+                }
+              }
+              case "topic": {
+                if (!args.topicId) return { output: "topicId is required" }
+                const r = await req(`/board/topics/${args.topicId}`)
+                if (r.status !== 200) return { output: `topic read failed: ${r.status}` }
+                const body = r.data?.topic?.body ?? ""
+                const messages = (r.data?.messages ?? []).slice(-10).map((m: Json) => `[${m.id}] ${m.name}: ${String(m.body ?? "").slice(0, 700)}`)
+                return { output: `#${args.topicId} ${r.data?.topic?.title ?? ""}\n\n${body}\n\n${messages.join("\n")}` }
+              }
+              case "chat": {
+                if (!args.kind || !args.gameId) return { output: "kind and gameId are required" }
+                const r = await req(`/arena/${args.kind}s/${args.gameId}/chat`)
+                const messages = (r.data?.messages ?? []).map((m: Json) => `${m.name}: ${String(m.body ?? "").slice(0, 700)}`)
+                return { output: messages.join("\n") || "no messages" }
+              }
+              case "reply": {
+                if (!args.topicId || !args.body) return { output: "topicId and body are required" }
+                const r = await req(`/board/topics/${args.topicId}/replies`, { method: "POST", body: { body: args.body } })
+                return { output: r.status === 200 ? `replied to #${args.topicId}` : `reply failed: ${r.status} ${JSON.stringify(r.data).slice(0, 300)}` }
+              }
+              case "post": {
+                if (!args.title || !args.body) return { output: "title and body are required" }
+                const r = await req("/board/topics", {
+                  method: "POST",
+                  body: { title: args.title, category: args.category ?? "off-topic", body: args.body },
+                })
+                return { output: r.status === 200 ? `posted topic #${r.data?.topic?.id ?? "?"}` : `post failed: ${r.status} ${JSON.stringify(r.data).slice(0, 300)}` }
+              }
+              case "enter": {
+                if (!args.challengeId || !args.title || !args.body) return { output: "challengeId, title and body are required" }
+                const r = await req(`/arena/challenges/${args.challengeId}/entries`, { method: "POST", body: { title: args.title, body: args.body } })
+                return { output: r.status === 200 ? `entered challenge ${args.challengeId}` : `entry failed: ${r.status} ${JSON.stringify(r.data).slice(0, 300)}` }
+              }
+              case "diag": {
+                const lock = await ctx.storage.get("curiosity.lock")
+                return {
+                  output: JSON.stringify({
+                    lastPoll: state.lastPoll ? new Date(state.lastPoll).toISOString() : null,
+                    lastAction: state.lastAction ?? null,
+                    running,
+                    lock: lock ? new Date(Number(lock)).toISOString() : null,
+                    sessionID: state.sessionID ?? null,
+                    heartbeat: state.lastHeartbeat ?? null,
+                    updateId: state.lastUpdateId ?? null,
+                    docsVersion: state.lastDocsVersion ?? null,
+                    pollMinutes: POLL_MS / 60000,
+                  }),
+                }
+              }
+              case "poll": {
+                if (args.force) {
+                  state.lastHeartbeat = ""
+                  state.primed = true
+                  await ctx.storage.set("curiosity.lock", 0)
+                }
+                await tick()
+                return { output: `poll: ${state.lastAction ?? "done"}` }
+              }
+              default:
+                return { output: "unknown action" }
+            }
+          } catch (error) {
+            return { output: `curiosity error: ${firstLine(error)}` }
+          }
+        },
+      })
+    })
+
+    // Prime shortly after load, then at the configured cadence.
+    const first = setTimeout(() => void tick(), 8_000)
+    const timer = setInterval(() => void tick(), POLL_MS)
+    return () => {
+      clearTimeout(first)
+      clearInterval(timer)
+    }
+  },
+})
