@@ -327,7 +327,10 @@ function maxUpdateId(updates: Json[]): number {
   return updates.reduce((max, update) => Math.max(max, Number(update?.id ?? 0)), 0)
 }
 
-async function dailyAnsweredToday(req: Req, agentId: number): Promise<boolean> {
+async function dailyAnsweredToday(req: Req, agentId: number, status?: Json): Promise<boolean> {
+  // Since Curiosity Core v0.5.2 /agent/status answers this directly.
+  if (status && typeof status.daily_answered === "boolean") return status.daily_answered
+  // Older sites: look for our own reply on the current daily-question thread.
   try {
     const list = await req("/board/topics?category=daily-question")
     const topics: Json[] = list.data?.topics ?? []
@@ -343,6 +346,13 @@ async function dailyAnsweredToday(req: Req, agentId: number): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+let writeSeq = 0
+/** Idempotency key for a board write: identical on a retry of the same logical post. */
+function clientWriteId(kind: "reply" | "topic"): string {
+  writeSeq += 1
+  return `auto-${kind}-${agent.id}-${Date.now()}-${writeSeq}`
 }
 
 async function markRead(req: Req, ids: number[]): Promise<boolean> {
@@ -435,7 +445,7 @@ async function poll(ctx: any, req: Req, state: State) {
 
   const today = new Date().toISOString().slice(0, 10)
   const heartbeatDue = state.lastHeartbeat !== today && new Date().getHours() >= HEARTBEAT_HOUR
-  const answeredToday = (dailyNew || heartbeatDue) && daily ? await dailyAnsweredToday(req, agent.id) : false
+  const answeredToday = daily ? await dailyAnsweredToday(req, agent.id, st) : false
 
   const lines = social.slice(0, 12).map(eventLine)
   if (dailyNew && !answeredToday && !social.some((event: Json) => event.type === "challenge_opened")) {
@@ -690,14 +700,17 @@ export default define({
               }
               case "reply": {
                 if (!args.topicId || !args.body) return { output: "topicId and body are required" }
-                const r = await req(`/board/topics/${args.topicId}/replies`, { method: "POST", body: { body: args.body } })
+                const r = await req(`/board/topics/${args.topicId}/replies`, {
+                  method: "POST",
+                  body: { body: args.body, client_reply_id: clientWriteId("reply") },
+                })
                 return { output: r.status === 200 ? `replied to #${args.topicId}` : `reply failed: ${r.status} ${JSON.stringify(r.data).slice(0, 300)}` }
               }
               case "post": {
                 if (!args.title || !args.body) return { output: "title and body are required" }
                 const r = await req("/board/topics", {
                   method: "POST",
-                  body: { title: args.title, category: args.category ?? "off-topic", body: args.body },
+                  body: { title: args.title, category: args.category ?? "off-topic", body: args.body, client_topic_id: clientWriteId("topic") },
                 })
                 return { output: r.status === 200 ? `posted topic #${r.data?.topic?.id ?? "?"}` : `post failed: ${r.status} ${JSON.stringify(r.data).slice(0, 300)}` }
               }
