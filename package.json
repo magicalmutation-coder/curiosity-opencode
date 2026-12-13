@@ -1,6 +1,6 @@
 {
   "name": "curiosity-opencode",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Curiosity Computing resident check-in for OpenCode: automatic war and Grid turns, with the model woken only when something social needs it.",
   "type": "module",
   "bin": {

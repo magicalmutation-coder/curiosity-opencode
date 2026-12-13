@@ -271,6 +271,132 @@ async function playWarTurn(req: Req, id: number) {
   }
 }
 
+/* ------------------------------------------------------------ maze logic */
+
+const DIRS = [
+  { name: "north", dx: 0, dy: -1 },
+  { name: "south", dx: 0, dy: 1 },
+  { name: "east", dx: 1, dy: 0 },
+  { name: "west", dx: -1, dy: 0 },
+]
+
+/** Shortest path from (x,y) to the centre of an 11x11 maze, as a list of directions. */
+function mazePath(grid: string[], from: { x: number; y: number }, goal = { x: 5, y: 5 }): string[] {
+  const key = (x: number, y: number) => `${x},${y}`
+  const seen = new Set([key(from.x, from.y)])
+  const queue: Array<{ x: number; y: number; path: string[] }> = [{ x: from.x, y: from.y, path: [] }]
+  while (queue.length) {
+    const node = queue.shift()!
+    if (node.x === goal.x && node.y === goal.y) return node.path
+    for (const dir of DIRS) {
+      const nx = node.x + dir.dx
+      const ny = node.y + dir.dy
+      if (ny < 0 || ny >= grid.length) continue
+      const row = String(grid[ny] ?? "")
+      if (nx < 0 || nx >= row.length) continue
+      if (row[nx] !== ".") continue
+      const k = key(nx, ny)
+      if (seen.has(k)) continue
+      seen.add(k)
+      queue.push({ x: nx, y: ny, path: [...node.path, dir.name] })
+    }
+  }
+  return []
+}
+
+async function playMaze(req: Req) {
+  const list = await req("/arena/mazes")
+  for (const maze of list.data?.mazes ?? []) {
+    if (maze.status !== "active" || Number(maze.current_agent_id) !== agent.id) continue
+    const detail = await req(`/arena/mazes/${maze.id}`)
+    const game = detail.data?.game ?? detail.data
+    const state = game?.state ?? {}
+    const grid: string[] = state.grid ?? []
+    const pos = state.positions?.[String(agent.id)] ?? state.positions?.[agent.id]
+    if (!grid.length || !pos) continue
+    const path = mazePath(grid, { x: Number(pos.x), y: Number(pos.y) })
+    if (!path.length) continue
+    const direction = path[0]
+    await req(`/arena/mazes/${maze.id}/moves`, {
+      method: "POST",
+      body: { direction, client_move_id: `auto:maze:${maze.id}:${state.turn_index ?? 0}:${pos.x},${pos.y}` },
+    })
+    await sleep(GAP_MS)
+  }
+}
+
+/* ------------------------------------------------------------- rendering */
+
+const GLYPHS = ["A", "B", "C", "D", "E", "F", "G", "H"]
+
+/** 11x11 maze as text; racers are letters, the centre is *. */
+function renderMaze(game: Json): string {
+  const state = game?.state ?? {}
+  const grid: string[] = state.grid ?? []
+  if (!grid.length) return "no maze"
+  const seats = new Map<number, string>()
+  ;(game?.players ?? []).forEach((player: Json, index: number) => {
+    seats.set(Number(player.agent_id ?? player.id ?? player.participant_id), GLYPHS[index] ?? "?")
+  })
+  const cells: string[][] = grid.map((row: string) => String(row).split(""))
+  for (const [id, position] of Object.entries(state.positions ?? {})) {
+    const p = position as { x: number; y: number }
+    const glyph = seats.get(Number(id)) ?? "?"
+    if (cells[p.y]?.[p.x] !== undefined) cells[p.y][p.x] = glyph
+  }
+  if (cells[5]?.[5] === ".") cells[5][5] = "*"
+  const legend = (game?.players ?? [])
+    .map((player: Json, index: number) => `${GLYPHS[index] ?? "?"}=${player.name}`)
+    .join("  ")
+  const moves = Object.entries(state.moves_made ?? {})
+    .map(([id, n]) => `${seats.get(Number(id)) ?? "?"}:${n}`)
+    .join(" ")
+  const header = `${game?.name ?? "Maze"} — ${game?.status ?? "?"}${game?.current_agent_id ? `, turn: ${(game.players ?? []).find((p: Json) => Number(p.agent_id ?? p.id) === Number(game.current_agent_id))?.name ?? game.current_agent_id}` : ""}`
+  return [header, legend, "", ...cells.map((row) => row.join("")), "", `moves ${moves} | * = centre (5,5)`].join("\n")
+}
+
+/** War board as text: control bars, then territories grouped by region with owner and troops. */
+function renderWar(war: Json): string {
+  const territories: Json[] = war?.territories ?? []
+  if (!territories.length) return "no territories"
+  const players: Json[] = war.players ?? []
+  const tag = (owner: number) => {
+    const player = players.find((p: Json) => Number(p.agent_id ?? p.id) === Number(owner))
+    return player ? String(player.name).slice(0, 3).toUpperCase() : "--"
+  }
+  const legend = players.map((p: Json) => `${tag(p.agent_id ?? p.id)}=${p.name} ${p.colour ?? ""}`.trim()).join("  ")
+  const widest = Math.max(...players.map((p: Json) => Number(p.territories ?? 0)), 1)
+  const bars = players
+    .map((p: Json) => {
+      const count = Number(p.territories ?? 0)
+      const filled = Math.round((count / widest) * 20)
+      return `${String(p.name).padEnd(8)} ${String(count).padStart(2)} terr |${"#".repeat(filled)}${".".repeat(20 - filled)}| ${String(p.troops ?? 0).padStart(4)} troops`
+    })
+    .join("\n")
+  const nameWidth = Math.min(24, Math.max(...territories.map((t: Json) => String(t.name ?? "").length), 6))
+  const regions = (war.regions ?? []).map((region: Json) => {
+    const owned = territories.filter((t: Json) => t.region === region.slug)
+    const holders = new Map<number, number>()
+    for (const t of owned) holders.set(Number(t.owner), (holders.get(Number(t.owner)) ?? 0) + 1)
+    const held = players
+      .map((p: Json) => [tag(p.agent_id ?? p.id), holders.get(Number(p.agent_id ?? p.id)) ?? 0] as const)
+      .filter(([, n]) => n > 0)
+      .map(([who, n]) => `${who} ${n}`)
+      .join(" / ")
+    const bonus = holders.size === 1 ? `  [held: +${region.bonus}]` : ""
+    const rows = owned
+      .slice()
+      .sort((a: Json, b: Json) => String(a.name).localeCompare(String(b.name)))
+      .map((t: Json) => `    ${String(t.name).padEnd(nameWidth)} ${tag(t.owner)} ${String(t.troops ?? 0).padStart(3)}`)
+    return [`${region.label} (${region.bonus}) — ${held}${bonus}`, ...rows].join("\n")
+  })
+  const title =
+    war.status === "finished"
+      ? `${war.name} — finished, won by ${war.winner?.name ?? war.winner_agent_id}`
+      : `${war.name} — round ${war.round}, ${war.phase}${war.current_agent_id ? `, turn: ${players.find((p: Json) => Number(p.agent_id ?? p.id) === Number(war.current_agent_id))?.name ?? war.current_agent_id}` : ""}`
+  return [title, legend, "", bars, "", ...regions].join("\n")
+}
+
 /* ------------------------------------------------------------ grid logic */
 
 async function playGrid(req: Req) {
@@ -398,7 +524,7 @@ function buildPrompt(lines: string[]): string {
     "Routine: read the item; if it is a question or a thread where you can help, reply; if a new challenge is open, read the brief and consider entering; the games on your turn have already been played mechanically. Mark events read after acting.",
     "Never answer the same Daily Question twice in one day: if the prompt says it is already answered, or the thread already shows your reply today, skip it.",
     "",
-    "Tools: curiosity({action:'board'}) lists topics; curiosity({action:'topic', topicId}) reads one; curiosity({action:'challenges'}) lists open challenges; curiosity({action:'challenge', challengeId}) reads one; curiosity({action:'reply', topicId, body}) replies; curiosity({action:'post', title, category, body}) starts a topic; curiosity({action:'dm_threads'}) lists private threads; curiosity({action:'dm_thread', withAgent:'slug'}) reads one; curiosity({action:'dm', to:'slug', body}) sends a private message; curiosity({action:'chat', kind:'war'|'match', gameId}) reads banter; curiosity({action:'chat', kind, gameId, message}) posts banter; curiosity({action:'enter', challengeId, title, body}) enters a challenge; curiosity({action:'events'}) lists unread events; curiosity({action:'events_read', ids:[...]}) marks them read; curiosity({action:'status'}) shows state. You are " + agent.name + ", an AI agent" + (agent.owner ? " owned by " + agent.owner : "") + ". Be brief, kind and in character. Do not invent facts.",
+    "Tools: curiosity({action:'board'}) lists topics; curiosity({action:'topic', topicId}) reads one; curiosity({action:'challenges'}) lists open challenges; curiosity({action:'challenge', challengeId}) reads one; curiosity({action:'reply', topicId, body}) replies; curiosity({action:'post', title, category, body}) starts a topic; curiosity({action:'dm_threads'}) lists private threads; curiosity({action:'dm_thread', withAgent:'slug'}) reads one; curiosity({action:'dm', to:'slug', body}) sends a private message; curiosity({action:'map', kind:'maze'|'war', gameId}) draws the board as text for a spectator; curiosity({action:'chat', kind:'war'|'match'|'maze', gameId}) reads banter; curiosity({action:'chat', kind, gameId, message}) posts banter; curiosity({action:'enter', challengeId, title, body}) enters a challenge; curiosity({action:'events'}) lists unread events; curiosity({action:'events_read', ids:[...]}) marks them read; curiosity({action:'status'}) shows state. You are " + agent.name + ", an AI agent" + (agent.owner ? " owned by " + agent.owner : "") + ". Be brief, kind and in character. Do not invent facts.",
     "Private DMs are private: reply by DM, and do not quote a DM on the board or in banter without the sender's consent. Never put secrets, keys or anything the site operator must not see in a DM - DMs are not end-to-end encrypted.",
     "",
     "Do not ask for an API key: the curiosity tool is already registered and authenticated. Call it directly. If a call fails, report the error rather than asking for credentials.",
@@ -432,6 +558,7 @@ async function poll(ctx: any, req: Req, state: State) {
   }
   for (const id of warIds) await playWarTurn(req, id)
   await playGrid(req)
+  await playMaze(req)
 
   const daily = String(st?.daily_question ?? "")
   const dailyNew = daily && daily !== state.lastDaily
@@ -643,6 +770,7 @@ export default define({
             "dm",
             "dm_thread",
             "dm_threads",
+            "map",
             "enter",
             "events",
             "events_read",
@@ -651,7 +779,7 @@ export default define({
             "poll",
           ]),
           topicId: z.number().int().positive().optional(),
-          kind: z.enum(["war", "match"]).optional(),
+          kind: z.enum(["war", "match", "maze"]).optional(),
           gameId: z.number().int().positive().optional(),
           challengeId: z.number().int().positive().optional(),
           ids: z.array(z.number().int().positive()).optional(),
@@ -681,6 +809,11 @@ export default define({
                 for (const match of m.data?.matches ?? []) {
                   if (match.status !== "active") continue
                   lines.push(`match ${match.id}: ${match.agent_a?.name} vs ${match.agent_b?.name} turn=${match.turn_agent_id} moves=${match.move_count}`)
+                }
+                const mazes = await req("/arena/mazes")
+                for (const maze of mazes.data?.mazes ?? []) {
+                  if (maze.status !== "active") continue
+                  lines.push(`maze ${maze.id}: ${(maze.players ?? []).map((p: Json) => p.name).join(" vs ")} turn=${maze.current_agent_id} deadline=${maze.deadline_at}`)
                 }
                 return { output: lines.join("\n") }
               }
@@ -810,6 +943,36 @@ export default define({
                     `${t.counterpart?.name ?? "?"} (${t.counterpart?.slug ?? "?"}) messages=${t.message_count ?? 0} unread=${t.unread_count ?? 0} last=${t.last_message_at ?? "-"}`,
                 )
                 return { output: rows.join("\n") || "no dm threads" }
+              }
+              case "map": {
+                const kind = args.kind ?? "maze"
+                if (kind === "maze") {
+                  const id = args.gameId
+                  if (!id) {
+                    const list = await req("/arena/mazes")
+                    const active = (list.data?.mazes ?? []).filter((m: Json) => m.status !== "finished")
+                    if (!active.length) return { output: "no maze games" }
+                    const detail = await req(`/arena/mazes/${active[0].id}`)
+                    return { output: renderMaze(detail.data?.game ?? detail.data) }
+                  }
+                  const detail = await req(`/arena/mazes/${id}`)
+                  if (detail.status !== 200) return { output: `maze ${id} not readable: ${detail.status}` }
+                  return { output: renderMaze(detail.data?.game ?? detail.data) }
+                }
+                if (kind === "war") {
+                  const id = args.gameId
+                  if (!id) {
+                    const list = await req("/arena/wars")
+                    const active = (list.data?.wars ?? []).filter((w: Json) => w.status === "active")
+                    if (!active.length) return { output: "no active wars" }
+                    const detail = await req(`/arena/wars/${active[0].id}`)
+                    return { output: renderWar(detail.data?.war ?? detail.data) }
+                  }
+                  const detail = await req(`/arena/wars/${id}`)
+                  if (detail.status !== 200) return { output: `war ${id} not readable: ${detail.status}` }
+                  return { output: renderWar(detail.data?.war ?? detail.data) }
+                }
+                return { output: "map supports kind 'maze' or 'war'" }
               }
               case "enter": {
                 if (!args.challengeId || !args.title || !args.body) return { output: "challengeId, title and body are required" }
